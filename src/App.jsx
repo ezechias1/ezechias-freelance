@@ -1,39 +1,31 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  AmbientLight,
-  CanvasTexture,
   Clock,
-  DirectionalLight,
-  Group,
   Mesh,
-  MeshBasicMaterial,
-  MeshStandardMaterial,
-  PerspectiveCamera,
+  OrthographicCamera,
   PlaneGeometry,
-  Raycaster,
   Scene,
+  ShaderMaterial,
   Vector2,
+  Vector4,
   WebGLRenderer,
 } from 'three'
 
 /* ------------------------------------------------------------------ *
- * Tokens
- *
- * The ground is manila — a warm, saturated paper rather than an
- * off-white. Cards sit *lighter* than the ground so they read as
- * physical things resting on a desk. Stamp blue is structural (labels,
- * numbers, rules); the green belongs to WhatsApp and is used nowhere
- * except the buttons that open it.
+ * Tokens — deep water. Near-black blue, aqua, ice. No warm cast.
  * ------------------------------------------------------------------ */
 const C = {
-  paper: '#EAE0CF',
-  paperDeep: '#E0D4BE',
-  card: '#FCF8F1',
-  ink: '#241B12',
-  muted: '#6E5C48',
-  rule: '#D2C4AC',
-  stamp: '#27357E',
-  action: '#0E6B37',
+  abyss: '#03080D',
+  glass: 'rgba(6,17,25,.70)',
+  glassHi: 'rgba(11,27,38,.80)',
+  text: '#E9F6F8',
+  muted: 'rgba(233,246,248,.60)',
+  rule: 'rgba(255,255,255,.13)',
+  ruleHi: 'rgba(95,232,208,.45)',
+  aqua: '#5FE8D0',
+  ice: '#8FD6FF',
+  action: '#25D366',
+  actionInk: '#03210F',
 }
 
 const DISPLAY = "'Fraunces', Georgia, serif"
@@ -103,9 +95,297 @@ const PROCESS = [
   },
 ]
 
+const QUAD_VERT = 'void main(){ gl_Position = vec4(position, 1.0); }'
+
+const MAX_RIPPLES = 14
+
+const WATER_FRAG = `
+precision highp float;
+
+uniform vec2  uRes;
+uniform float uTime;
+uniform float uScroll;
+uniform vec2  uMouse;                    // world space, or far away when absent
+uniform vec4  uRipples[${MAX_RIPPLES}];  // xy = origin, z = birth time, w = strength
+
+// Height of the surface at p. Ambient swell keeps it alive; each ripple
+// is an expanding wavefront that decays with age and distance, so a
+// click reads as a splash and a moving cursor drags a wake.
+float surface(vec2 p, float t){
+  float h = 0.0;
+
+  h += sin(p.x * 1.15 + t * 0.62) * 0.34;
+  h += sin(p.y * 0.94 - t * 0.48) * 0.30;
+  h += sin((p.x + p.y) * 1.63 + t * 0.85) * 0.20;
+  h += sin((p.x - p.y) * 2.42 - t * 1.10) * 0.14;
+  h += sin(p.x * 4.10 - t * 1.45) * 0.075;
+  h += sin(p.y * 5.30 + t * 1.70) * 0.062;
+  h += sin((p.x * 0.7 + p.y * 1.3) * 7.9 + t * 2.15) * 0.030;
+  h += sin((p.x * 1.4 - p.y * 0.6) * 10.7 - t * 2.60) * 0.020;
+
+  for (int i = 0; i < ${MAX_RIPPLES}; i++) {
+    vec4 r = uRipples[i];
+    if (r.w <= 0.0) continue;
+    float age = t - r.z;
+    if (age < 0.0 || age > 7.0) continue;
+
+    float d = distance(p, r.xy);
+    float front = age * 1.55;
+    float ring = d - front;
+
+    float env = exp(-abs(ring) * 1.9) * exp(-age * 0.46) * exp(-d * 0.16);
+    h += sin(ring * 12.5) * env * r.w * 1.35;
+  }
+
+  // The cursor keeps a small dimple under it.
+  float dm = distance(p, uMouse);
+  h += exp(-dm * dm * 3.2) * 0.16 * sin(t * 3.1 - dm * 6.0);
+
+  return h;
+}
+
+float caustic(vec2 p, float t){
+  vec2 i = p;
+  float c = 1.0;
+  float inten = 0.005;
+  for (int n = 0; n < 4; n++) {
+    float tt = t * 0.30 * (1.0 - (3.0 / float(n + 1)));
+    i = p + vec2(cos(tt - i.x) + sin(tt + i.y), sin(tt - i.y) + cos(tt + i.x));
+    c += 1.0 / length(vec2(p.x / (sin(i.x + tt) / inten), p.y / (cos(i.y + tt) / inten)));
+  }
+  c /= 4.0;
+  c = 1.17 - pow(c, 1.4);
+  return clamp(pow(abs(c), 5.0), 0.0, 1.0);
+}
+
+float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+
+void main(){
+  vec2 uv = gl_FragCoord.xy / uRes;
+  float aspect = uRes.x / uRes.y;
+  vec2 p = (uv - 0.5) * vec2(aspect, 1.0) * 6.0;
+  float t = uTime;
+
+  float e = 0.012;
+  float h  = surface(p, t);
+  float hx = surface(p + vec2(e, 0.0), t) - h;
+  float hy = surface(p + vec2(0.0, e), t) - h;
+
+  vec3 n = normalize(vec3(-hx * 15.0, -hy * 15.0, 0.34));
+
+  // Depth. Darker toward the bottom of the page, opening up above.
+  float depth = clamp(uv.y + uScroll * 0.18, 0.0, 1.4);
+  vec3 abyss   = vec3(0.010, 0.030, 0.052);
+  vec3 shallow = vec3(0.022, 0.105, 0.150);
+  vec3 col = mix(abyss, shallow, smoothstep(-0.1, 1.15, depth));
+
+  // Light bending through the surface.
+  vec2 cuv = p * 2.15 + n.xy * 0.40;
+  float ca = caustic(cuv, t);
+  col += vec3(0.05, 0.26, 0.30) * ca * (0.24 + depth * 0.30);
+
+  // Two speculars: a tight glint and a broader sheen.
+  vec3 L1 = normalize(vec3(0.34, 0.60, 0.72));
+  float s1 = pow(max(dot(n, normalize(L1 + vec3(0.0, 0.0, 1.0))), 0.0), 84.0);
+  col += vec3(0.75, 0.96, 1.00) * min(s1, 1.0) * 1.55;
+
+  vec3 L2 = normalize(vec3(-0.52, 0.28, 0.80));
+  float s2 = pow(max(dot(n, normalize(L2 + vec3(0.0, 0.0, 1.0))), 0.0), 26.0);
+  col += vec3(0.13, 0.58, 0.70) * min(s2, 1.0) * 0.55;
+
+  // Grazing sheen.
+  float fres = pow(1.0 - clamp(n.z, 0.0, 1.0), 3.0);
+  col += vec3(0.045, 0.250, 0.330) * fres * 0.60;
+
+  // Foam on the steepest water — where a splash breaks.
+  float steep = clamp(length(vec2(hx, hy)) * 34.0, 0.0, 1.0);
+  col += vec3(0.74, 0.94, 1.00) * smoothstep(0.36, 0.98, steep) * 0.46;
+
+  // Cool depth low down. No warm cast anywhere.
+  col += vec3(0.012, 0.070, 0.135) * (1.0 - smoothstep(0.0, 1.0, depth)) * 0.55;
+
+  float vig = smoothstep(1.45, 0.30, length((uv - 0.5) * vec2(1.15, 1.0)));
+  col *= 0.40 + vig * 0.52;
+
+  col += (hash(gl_FragCoord.xy + fract(t) * 71.3) - 0.5) * 0.014;
+  col = pow(clamp(col, 0.0, 1.0), vec3(0.95));
+
+  gl_FragColor = vec4(col, 1.0);
+}
+`
+
 /* ------------------------------------------------------------------ *
- * Reveal — IntersectionObserver with a timeout fallback so content
- * still appears if the observer never fires.
+ * Water background.
+ *
+ * The surface is evaluated analytically in the fragment shader: layered
+ * swell for the ambient motion, plus a ring buffer of expanding
+ * wavefronts. Moving the cursor drags a wake, clicking drops a splash,
+ * and droplets land on their own so the water is never still.
+ * ------------------------------------------------------------------ */
+function WaterBackground() {
+  const canvasRef = useRef(null)
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
+    let renderer
+    try {
+      renderer = new WebGLRenderer({ canvas, antialias: false })
+    } catch {
+      return // no WebGL: the page keeps its flat background and still reads
+    }
+
+    const small = window.innerWidth < 700
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, small ? 1.2 : 1.6))
+    renderer.setSize(window.innerWidth, window.innerHeight)
+
+    const scene = new Scene()
+    const camera = new OrthographicCamera(-1, 1, 1, -1, 0, 1)
+    const quad = new PlaneGeometry(2, 2)
+
+    const ripples = Array.from({ length: MAX_RIPPLES }, () => new Vector4(0, 0, -100, 0))
+    const uniforms = {
+      uRes: { value: new Vector2() },
+      uTime: { value: 0 },
+      uScroll: { value: 0 },
+      uMouse: { value: new Vector2(-999, -999) },
+      uRipples: { value: ripples },
+    }
+
+    const material = new ShaderMaterial({
+      vertexShader: QUAD_VERT,
+      fragmentShader: WATER_FRAG,
+      uniforms,
+    })
+    scene.add(new Mesh(quad, material))
+
+    const resize = () => {
+      renderer.setSize(window.innerWidth, window.innerHeight)
+      const dpr = renderer.getPixelRatio()
+      uniforms.uRes.value.set(window.innerWidth * dpr, window.innerHeight * dpr)
+    }
+    resize()
+    window.addEventListener('resize', resize)
+
+    const clock = new Clock()
+    let cursor = 0
+    const addRipple = (x, y, strength) => {
+      ripples[cursor].set(x, y, clock.getElapsedTime(), strength)
+      cursor = (cursor + 1) % MAX_RIPPLES
+    }
+
+    const toWorld = (clientX, clientY) => {
+      const aspect = window.innerWidth / window.innerHeight
+      return [
+        (clientX / window.innerWidth - 0.5) * aspect * 6.0,
+        (0.5 - clientY / window.innerHeight) * 6.0,
+      ]
+    }
+
+    let lastX = 0
+    let lastY = 0
+    let lastSpawn = 0
+
+    const onMove = (e) => {
+      const [x, y] = toWorld(e.clientX, e.clientY)
+      uniforms.uMouse.value.set(x, y)
+      const moved = Math.hypot(e.clientX - lastX, e.clientY - lastY)
+      const now = clock.getElapsedTime()
+      if (moved > 26 && now - lastSpawn > 0.06) {
+        addRipple(x, y, Math.min(0.05 + moved / 900, 0.13))
+        lastSpawn = now
+        lastX = e.clientX
+        lastY = e.clientY
+      }
+    }
+    const onDown = (e) => {
+      const [x, y] = toWorld(e.clientX, e.clientY)
+      addRipple(x, y, 0.42) // a proper splash
+    }
+    const onLeave = () => uniforms.uMouse.value.set(-999, -999)
+    const onTouch = (e) => {
+      const tt = e.touches[0]
+      if (!tt) return
+      const [x, y] = toWorld(tt.clientX, tt.clientY)
+      uniforms.uMouse.value.set(x, y)
+      const now = clock.getElapsedTime()
+      if (now - lastSpawn > 0.09) {
+        addRipple(x, y, 0.2)
+        lastSpawn = now
+      }
+    }
+
+    window.addEventListener('mousemove', onMove, { passive: true })
+    window.addEventListener('mousedown', onDown, { passive: true })
+    window.addEventListener('touchstart', onTouch, { passive: true })
+    window.addEventListener('touchmove', onTouch, { passive: true })
+    document.addEventListener('mouseleave', onLeave)
+
+    let scrollTarget = 0
+    const onScroll = () => {
+      const range = document.body.scrollHeight - window.innerHeight
+      scrollTarget = range > 0 ? window.scrollY / range : 0
+    }
+    onScroll()
+    window.addEventListener('scroll', onScroll, { passive: true })
+
+    // Seed a few so the surface has something going on immediately.
+    for (let i = 0; i < 4; i++) {
+      addRipple((Math.random() - 0.5) * 7, (Math.random() - 0.5) * 5, 0.10 + Math.random() * 0.08)
+    }
+
+    let raf
+    let nextDrop = 0.6
+    const frame = () => {
+      raf = requestAnimationFrame(frame)
+      const t = clock.getElapsedTime()
+
+      if (t > nextDrop) {
+        addRipple((Math.random() - 0.5) * 7.6, (Math.random() - 0.5) * 5.4, 0.13 + Math.random() * 0.15)
+        nextDrop = t + 0.32 + Math.random() * 0.7
+      }
+
+      uniforms.uTime.value = t
+      uniforms.uScroll.value += (scrollTarget - uniforms.uScroll.value) * 0.05
+      renderer.render(scene, camera)
+    }
+
+    if (reduced) {
+      uniforms.uTime.value = 2.4
+      renderer.render(scene, camera)
+    } else {
+      frame()
+    }
+
+    return () => {
+      cancelAnimationFrame(raf)
+      window.removeEventListener('resize', resize)
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('touchstart', onTouch)
+      window.removeEventListener('touchmove', onTouch)
+      window.removeEventListener('scroll', onScroll)
+      document.removeEventListener('mouseleave', onLeave)
+      quad.dispose()
+      material.dispose()
+      renderer.dispose()
+    }
+  }, [])
+
+  return (
+    <canvas
+      ref={canvasRef}
+      aria-hidden="true"
+      style={{ position: 'fixed', inset: 0, zIndex: 0, display: 'block' }}
+    />
+  )
+}
+
+/* ------------------------------------------------------------------ *
+ * Presentational pieces
  * ------------------------------------------------------------------ */
 function Reveal({ children, delay = 0 }) {
   const ref = useRef(null)
@@ -139,8 +419,8 @@ function Reveal({ children, delay = 0 }) {
       className="reveal"
       style={{
         opacity: shown ? 1 : 0,
-        transform: shown ? 'none' : 'translateY(20px)',
-        transition: `opacity .7s cubic-bezier(.2,.7,.3,1) ${delay}s, transform .7s cubic-bezier(.2,.7,.3,1) ${delay}s`,
+        transform: shown ? 'none' : 'translateY(22px)',
+        transition: `opacity .8s cubic-bezier(.2,.7,.3,1) ${delay}s, transform .8s cubic-bezier(.2,.7,.3,1) ${delay}s`,
       }}
     >
       {children}
@@ -154,7 +434,7 @@ const Shell = ({ children, id, style }) => (
     style={{
       maxWidth: 1120,
       margin: '0 auto',
-      padding: 'clamp(60px,7.5vw,96px) clamp(20px,5vw,44px)',
+      padding: 'clamp(64px,8vw,110px) clamp(20px,5vw,44px)',
       ...style,
     }}
   >
@@ -166,9 +446,9 @@ const Eyebrow = ({ children }) => (
   <div
     style={{
       font: `600 12px/1 ${BODY}`,
-      letterSpacing: '.18em',
+      letterSpacing: '.2em',
       textTransform: 'uppercase',
-      color: C.stamp,
+      color: C.aqua,
       marginBottom: 'clamp(16px,2vw,22px)',
     }}
   >
@@ -182,8 +462,9 @@ const SectionTitle = ({ children }) => (
       font: `500 clamp(30px,4.6vw,54px)/1.08 ${DISPLAY}`,
       fontVariationSettings: "'SOFT' 40, 'WONK' 1, 'opsz' 90",
       letterSpacing: '-.015em',
-      color: C.ink,
+      color: C.text,
       margin: 0,
+      textShadow: '0 4px 30px rgba(0,0,0,.7)',
     }}
   >
     {children}
@@ -193,16 +474,26 @@ const SectionTitle = ({ children }) => (
 const Lede = ({ children, style }) => (
   <p
     style={{
-      font: `400 clamp(16px,1.5vw,18px)/1.65 ${BODY}`,
+      font: `400 clamp(16px,1.5vw,18px)/1.68 ${BODY}`,
       color: C.muted,
       maxWidth: 620,
       margin: 'clamp(16px,2vw,20px) 0 0',
+      textShadow: '0 2px 18px rgba(0,0,0,.6)',
       ...style,
     }}
   >
     {children}
   </p>
 )
+
+const glass = {
+  background: C.glass,
+  backdropFilter: 'blur(22px) saturate(1.25)',
+  WebkitBackdropFilter: 'blur(22px) saturate(1.25)',
+  border: `1px solid ${C.rule}`,
+  borderRadius: 16,
+  boxShadow: '0 30px 70px -34px rgba(0,0,0,.95), inset 0 1px 0 rgba(255,255,255,.06)',
+}
 
 function WhatsAppButton({ children, size = 'md' }) {
   const big = size === 'lg'
@@ -217,12 +508,12 @@ function WhatsAppButton({ children, size = 'md' }) {
         alignItems: 'center',
         gap: 10,
         background: C.action,
-        color: '#FCF8F1',
+        color: C.actionInk,
         textDecoration: 'none',
         font: `700 ${big ? 'clamp(16px,1.7vw,18px)' : '15px'}/1 ${BODY}`,
         padding: big ? '18px 28px' : '13px 20px',
         borderRadius: 999,
-        boxShadow: '0 10px 24px -12px rgba(14,107,55,.75)',
+        boxShadow: '0 12px 32px -12px rgba(37,211,102,.6)',
       }}
     >
       <svg width={big ? 20 : 17} height={big ? 20 : 17} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -233,15 +524,33 @@ function WhatsAppButton({ children, size = 'md' }) {
   )
 }
 
-/* ------------------------------------------------------------------ *
- * Card — the page's through-line. Lighter than the ground, with a
- * warm shadow so it reads as a physical object resting on paper.
- * ------------------------------------------------------------------ */
-const cardBase = {
-  background: C.card,
-  border: `1px solid ${C.rule}`,
-  borderRadius: 18,
-  boxShadow: '0 1px 0 rgba(36,27,18,.04), 0 22px 44px -26px rgba(36,27,18,.42)',
+function TiltCard({ children, style }) {
+  const ref = useRef(null)
+
+  const onMove = (e) => {
+    const el = ref.current
+    if (!el) return
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    const r = el.getBoundingClientRect()
+    const px = (e.clientX - r.left) / r.width
+    const py = (e.clientY - r.top) / r.height
+    el.style.transform = `perspective(1000px) rotateY(${(px - 0.5) * 7}deg) rotateX(${
+      (0.5 - py) * 7
+    }deg) translateY(-5px)`
+    el.style.setProperty('--sx', `${px * 100}%`)
+    el.style.setProperty('--sy', `${py * 100}%`)
+  }
+
+  const onLeave = () => {
+    if (ref.current) ref.current.style.transform = ''
+  }
+
+  return (
+    <article ref={ref} className="svc" onMouseMove={onMove} onMouseLeave={onLeave} style={style}>
+      <span className="sheen" aria-hidden="true" />
+      {children}
+    </article>
+  )
 }
 
 function Nav() {
@@ -259,11 +568,11 @@ function Nav() {
         position: 'sticky',
         top: 0,
         zIndex: 20,
-        background: solid ? 'rgba(234,224,207,.86)' : 'transparent',
-        backdropFilter: solid ? 'blur(12px)' : 'none',
-        WebkitBackdropFilter: solid ? 'blur(12px)' : 'none',
+        background: solid ? 'rgba(3,8,13,.72)' : 'transparent',
+        backdropFilter: solid ? 'blur(16px)' : 'none',
+        WebkitBackdropFilter: solid ? 'blur(16px)' : 'none',
         borderBottom: `1px solid ${solid ? C.rule : 'transparent'}`,
-        transition: 'background .3s, border-color .3s',
+        transition: 'background .35s, border-color .35s',
       }}
     >
       <nav
@@ -282,7 +591,7 @@ function Nav() {
           style={{
             font: `600 17px/1 ${DISPLAY}`,
             fontVariationSettings: "'SOFT' 40, 'WONK' 1",
-            color: C.ink,
+            color: C.text,
             textDecoration: 'none',
             letterSpacing: '-.01em',
           }}
@@ -291,16 +600,7 @@ function Nav() {
         </a>
         <div style={{ display: 'flex', alignItems: 'center', gap: 'clamp(14px,2.4vw,30px)' }}>
           {NAV.slice(1, 3).map(([href, label]) => (
-            <a
-              key={href}
-              className="navlink"
-              href={href}
-              style={{
-                font: `500 15px/1 ${BODY}`,
-                color: C.muted,
-                textDecoration: 'none',
-              }}
-            >
+            <a key={href} className="navlink" href={href} style={{ font: `500 15px/1 ${BODY}`, color: C.muted, textDecoration: 'none' }}>
               {label}
             </a>
           ))}
@@ -311,441 +611,97 @@ function Nav() {
   )
 }
 
-/* ------------------------------------------------------------------ *
- * Hero scene — the four things I build, as physical cards in 3D.
- *
- * Deliberately NOT the studio site's raymarched blob: this is real
- * geometry, matte paper, warm directional light. Cards catch the light
- * and lean toward the cursor. Same identity as the rest of the page,
- * with actual depth behind it.
- * ------------------------------------------------------------------ */
-function roundRect(g, x, y, w, h, r) {
-  g.beginPath()
-  g.moveTo(x + r, y)
-  g.arcTo(x + w, y, x + w, y + h, r)
-  g.arcTo(x + w, y + h, x, y + h, r)
-  g.arcTo(x, y + h, x, y, r)
-  g.arcTo(x, y, x + w, y, r)
-  g.closePath()
-}
-
-function wrapLines(g, text, maxWidth) {
-  const words = text.split(' ')
-  const lines = []
-  let line = ''
-  for (const word of words) {
-    const test = line ? `${line} ${word}` : word
-    if (g.measureText(test).width > maxWidth && line) {
-      lines.push(line)
-      line = word
-    } else {
-      line = test
-    }
-  }
-  if (line) lines.push(line)
-  return lines
-}
-
-function makeCardTexture(service) {
-  const W = 620
-  const H = 860
-  const c = document.createElement('canvas')
-  c.width = W
-  c.height = H
-  const g = c.getContext('2d')
-
-  g.clearRect(0, 0, W, H)
-  roundRect(g, 6, 6, W - 12, H - 12, 52)
-  g.fillStyle = C.card
-  g.fill()
-  g.strokeStyle = C.rule
-  g.lineWidth = 3
-  g.stroke()
-
-  // Paper tooth, so the face isn't a flat fill under the light.
-  g.save()
-  roundRect(g, 6, 6, W - 12, H - 12, 52)
-  g.clip()
-  for (let n = 0; n < 2600; n++) {
-    g.fillStyle = `rgba(36,27,18,${Math.random() * 0.04})`
-    g.fillRect(Math.random() * W, Math.random() * H, 1.8, 1.8)
-  }
-  g.restore()
-
-  const pad = 58
-
-  g.fillStyle = C.stamp
-  g.font = "600 34px Karla, system-ui, sans-serif"
-  g.fillText(service.n, pad, pad + 40)
-
-  g.fillStyle = C.ink
-  g.font = "500 74px Fraunces, Georgia, serif"
-  const titleLines = wrapLines(g, service.name, W - pad * 2)
-  titleLines.forEach((line, k) => g.fillText(line, pad, 260 + k * 80))
-
-  g.fillStyle = C.stamp
-  g.font = "500 36px Karla, system-ui, sans-serif"
-  const lineY = 260 + titleLines.length * 80 + 44
-  wrapLines(g, service.line, W - pad * 2).forEach((line, k) =>
-    g.fillText(line, pad, lineY + k * 48)
-  )
-
-  g.strokeStyle = C.rule
-  g.lineWidth = 2
-  g.beginPath()
-  g.moveTo(pad, H - 210)
-  g.lineTo(W - pad, H - 210)
-  g.stroke()
-
-  g.fillStyle = C.muted
-  g.font = "400 31px Karla, system-ui, sans-serif"
-  service.tags.slice(0, 3).forEach((tag, k) => g.fillText(tag, pad, H - 155 + k * 45))
-
-  const tex = new CanvasTexture(c)
-  tex.anisotropy = 8
-  return tex
-}
-
-/** Soft contact shadow, so the cards sit in space instead of floating. */
-function makeShadowTexture() {
-  const S = 256
-  const c = document.createElement('canvas')
-  c.width = S
-  c.height = S
-  const g = c.getContext('2d')
-  const grd = g.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2)
-  grd.addColorStop(0, 'rgba(36,27,18,.26)')
-  grd.addColorStop(0.42, 'rgba(36,27,18,.09)')
-  grd.addColorStop(1, 'rgba(36,27,18,0)')
-  g.fillStyle = grd
-  g.fillRect(0, 0, S, S)
-  return new CanvasTexture(c)
-}
-
-function HeroScene() {
-  const mountRef = useRef(null)
-
-  useEffect(() => {
-    const mount = mountRef.current
-    if (!mount) return
-
-    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    let renderer
-    let raf
-    let disposed = false
-
-    const start = async () => {
-      if (document.fonts && document.fonts.ready) {
-        try {
-          await document.fonts.ready
-        } catch {
-          /* fall through to system fonts */
-        }
-      }
-      if (disposed) return
-
-      let width = mount.clientWidth
-      let height = mount.clientHeight
-      if (!width || !height) return
-
-      try {
-        renderer = new WebGLRenderer({ antialias: true, alpha: true })
-      } catch {
-        return // no WebGL: the page still reads fine without the scene
-      }
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
-      renderer.setSize(width, height)
-      mount.appendChild(renderer.domElement)
-
-      const scene = new Scene()
-      const camera = new PerspectiveCamera(40, width / height, 0.1, 100)
-      camera.position.set(0, -0.05, 5.15)
-
-      // Kept low: the paper should read as warm off-white, not blown-out.
-      scene.add(new AmbientLight(0xfff3e2, 1.85))
-      const key = new DirectionalLight(0xfff6ea, 1.5)
-      key.position.set(2.2, 3, 4)
-      scene.add(key)
-      const fill = new DirectionalLight(0xaab8ff, 0.32)
-      fill.position.set(-3, 1, 2.4)
-      scene.add(fill)
-
-      const group = new Group()
-      const BASE_ROT = -0.14
-      group.rotation.y = BASE_ROT
-      scene.add(group)
-
-      const shadowTex = makeShadowTexture()
-      const shadowGeo = new PlaneGeometry(1.95, 2.6)
-      const cardGeo = new PlaneGeometry(1.55, 2.15)
-
-      const cards = SERVICES.map((service, i) => {
-        const holder = new Group()
-        // Spread wide enough that every card's title stays readable.
-        // Fanned like cards held in a hand: the front one reads in full,
-        // the rest peek out behind it. Hovering brings one forward.
-        const f = i - 1.5
-        holder.position.set(f * 0.42, -Math.abs(f) * 0.07, -i * 0.05)
-        holder.rotation.z = -f * 0.15
-        holder.rotation.y = f * 0.05
-
-        const shadow = new Mesh(
-          shadowGeo,
-          new MeshBasicMaterial({ map: shadowTex, transparent: true, depthWrite: false })
-        )
-        shadow.position.set(0.07, -0.12, -0.04)
-        holder.add(shadow)
-
-        const card = new Mesh(
-          cardGeo,
-          new MeshStandardMaterial({
-            map: makeCardTexture(service),
-            transparent: true,
-            roughness: 0.95,
-            metalness: 0,
-          })
-        )
-        holder.add(card)
-
-        holder.userData = { baseY: holder.position.y, baseZ: holder.position.z, lift: 0, card }
-        group.add(holder)
-        return holder
-      })
-
-      const pointer = new Vector2(-10, -10)
-      const raycaster = new Raycaster()
-      const targetRot = { x: 0, y: BASE_ROT }
-
-      const onMove = (e) => {
-        const rect = mount.getBoundingClientRect()
-        pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1
-        pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1
-        const gx = (e.clientX / window.innerWidth - 0.5) * 2
-        const gy = (e.clientY / window.innerHeight - 0.5) * 2
-        targetRot.y = BASE_ROT + gx * 0.3
-        targetRot.x = gy * 0.16
-      }
-      window.addEventListener('mousemove', onMove)
-
-      const resize = () => {
-        width = mount.clientWidth
-        height = mount.clientHeight
-        if (!width || !height) return
-        camera.aspect = width / height
-        camera.updateProjectionMatrix()
-        renderer.setSize(width, height)
-      }
-      window.addEventListener('resize', resize)
-
-      const clock = new Clock()
-      const render = () => {
-        const t = clock.getElapsedTime()
-
-        group.rotation.y += (targetRot.y - group.rotation.y) * 0.06
-        group.rotation.x += (targetRot.x - group.rotation.x) * 0.06
-
-        raycaster.setFromCamera(pointer, camera)
-        const faces = cards.map((h) => h.userData.card)
-        const hit = raycaster.intersectObjects(faces)[0]
-
-        cards.forEach((holder, i) => {
-          const hovered = hit && hit.object === holder.userData.card
-          holder.userData.lift += ((hovered ? 1 : 0) - holder.userData.lift) * 0.12
-          const bob = Math.sin(t * 0.65 + i * 1.2) * 0.04
-          holder.position.y = holder.userData.baseY + bob + holder.userData.lift * 0.12
-          holder.position.z = holder.userData.baseZ + holder.userData.lift * 0.85
-          const s = 1 + holder.userData.lift * 0.07
-          holder.scale.set(s, s, 1)
-        })
-
-        renderer.render(scene, camera)
-      }
-
-      if (reduced) {
-        render()
-      } else {
-        const loop = () => {
-          raf = requestAnimationFrame(loop)
-          render()
-        }
-        loop()
-      }
-
-      renderer.userData = { onMove, resize, cardGeo, shadowGeo, shadowTex, cards }
-    }
-
-    start()
-
-    return () => {
-      disposed = true
-      cancelAnimationFrame(raf)
-      if (renderer) {
-        const d = renderer.userData || {}
-        window.removeEventListener('mousemove', d.onMove)
-        window.removeEventListener('resize', d.resize)
-        d.cardGeo?.dispose()
-        d.shadowGeo?.dispose()
-        d.shadowTex?.dispose()
-        d.cards?.forEach((h) => {
-          h.children.forEach((m) => {
-            if (m.material.map && m.material.map !== d.shadowTex) m.material.map.dispose()
-            m.material.dispose()
-          })
-        })
-        renderer.domElement.remove()
-        renderer.dispose()
-      }
-    }
-  }, [])
-
-  return (
-    <div
-      ref={mountRef}
-      aria-hidden="true"
-      style={{
-        width: '100%',
-        height: 'clamp(420px,48vw,620px)',
-        pointerEvents: 'none',
-      }}
-    />
-  )
-}
-
 function Hero() {
   return (
-    <Shell id="top" style={{ paddingTop: 'clamp(28px,5vw,56px)' }}>
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'minmax(0,1.25fr) minmax(0,1fr)',
-          gap: 'clamp(20px,3vw,44px)',
-          alignItems: 'center',
-        }}
-        className="herogrid"
-      >
-        <div>
-          <Reveal>
-            <h1
-              style={{
-                font: `500 clamp(38px,5.9vw,72px)/1.04 ${DISPLAY}`,
-                fontVariationSettings: "'SOFT' 50, 'WONK' 1, 'opsz' 144",
-                letterSpacing: '-.025em',
-                color: C.ink,
-                margin: 0,
-              }}
-            >
-              Websites, apps and AI&nbsp;automation —{' '}
-              <em
-                style={{
-                  fontStyle: 'italic',
-                  color: C.stamp,
-                  fontVariationSettings: "'SOFT' 60, 'WONK' 1",
-                }}
-              >
-                built properly.
-              </em>
-            </h1>
-          </Reveal>
-          <Reveal delay={0.08}>
-            <Lede style={{ fontSize: 'clamp(17px,1.7vw,20px)', color: C.ink, opacity: 0.78 }}>
-              I'm a full-stack developer in Cape Town. I work with businesses that need something real
-              built — not a template with their logo dropped on it.
-            </Lede>
-          </Reveal>
-          <Reveal delay={0.14}>
-            <div
-              style={{
-                display: 'flex',
-                flexWrap: 'wrap',
-                gap: 14,
-                alignItems: 'center',
-                marginTop: 'clamp(24px,3vw,34px)',
-              }}
-            >
-              <WhatsAppButton size="lg">Message me on WhatsApp</WhatsAppButton>
-              <a
-                className="ghost"
-                href="#services"
-                style={{
-                  font: `600 15px/1 ${BODY}`,
-                  color: C.ink,
-                  textDecoration: 'none',
-                  padding: '17px 22px',
-                  borderRadius: 999,
-                  border: `1px solid ${C.rule}`,
-                }}
-              >
-                See what I build ↓
-              </a>
-            </div>
-          </Reveal>
-          <Reveal delay={0.2}>
-            <dl
-              style={{
-                display: 'flex',
-                flexWrap: 'wrap',
-                gap: 'clamp(18px,3vw,38px)',
-                margin: 'clamp(28px,3.4vw,40px) 0 0',
-                paddingTop: 'clamp(20px,2.6vw,26px)',
-                borderTop: `1px solid ${C.rule}`,
-              }}
-            >
-              {[
-                ['Available', 'Taking work now'],
-                ['Quotes', 'Fixed price, in writing'],
-                ['Handover', 'Everything in your name'],
-              ].map(([k, v]) => (
-                <div key={k}>
-                  <dt
-                    style={{
-                      font: `600 11px/1 ${BODY}`,
-                      letterSpacing: '.16em',
-                      textTransform: 'uppercase',
-                      color: C.stamp,
-                      marginBottom: 7,
-                    }}
-                  >
-                    {k}
-                  </dt>
-                  <dd style={{ font: `400 14.5px/1.4 ${BODY}`, color: C.muted, margin: 0 }}>{v}</dd>
-                </div>
-              ))}
-            </dl>
-          </Reveal>
+    <Shell
+      id="top"
+      style={{
+        minHeight: 'calc(100vh - 66px)',
+        display: 'flex',
+        flexDirection: 'column',
+        justifyContent: 'center',
+        paddingTop: 'clamp(40px,7vw,80px)',
+      }}
+    >
+      <Reveal>
+        <h1
+          style={{
+            font: `500 clamp(40px,7vw,88px)/1.02 ${DISPLAY}`,
+            fontVariationSettings: "'SOFT' 50, 'WONK' 1, 'opsz' 144",
+            letterSpacing: '-.028em',
+            color: C.text,
+            margin: 0,
+            maxWidth: 15 + 'ch',
+            textShadow: '0 6px 44px rgba(0,0,0,.85)',
+          }}
+        >
+          Websites, apps and AI&nbsp;automation —{' '}
+          <em
+            style={{
+              fontStyle: 'italic',
+              color: C.aqua,
+              fontVariationSettings: "'SOFT' 60, 'WONK' 1",
+              textShadow: '0 0 46px rgba(95,232,208,.45)',
+            }}
+          >
+            built properly.
+          </em>
+        </h1>
+      </Reveal>
+
+      <Reveal delay={0.1}>
+        <Lede style={{ fontSize: 'clamp(17px,1.7vw,20px)', color: 'rgba(233,246,248,.82)' }}>
+          I'm a full-stack developer in Cape Town. I work with businesses that need something real
+          built — not a template with their logo dropped on it.
+        </Lede>
+      </Reveal>
+
+      <Reveal delay={0.18}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14, alignItems: 'center', marginTop: 'clamp(26px,3.4vw,38px)' }}>
+          <WhatsAppButton size="lg">Message me on WhatsApp</WhatsAppButton>
+          <a
+            className="ghost"
+            href="#services"
+            style={{
+              font: `600 15px/1 ${BODY}`,
+              color: C.text,
+              textDecoration: 'none',
+              padding: '17px 22px',
+              borderRadius: 999,
+              border: `1px solid ${C.rule}`,
+            }}
+          >
+            See what I build ↓
+          </a>
         </div>
+      </Reveal>
 
-        <HeroScene />
-      </div>
+      <Reveal delay={0.26}>
+        <dl
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: 'clamp(18px,3vw,40px)',
+            margin: 'clamp(34px,4.4vw,54px) 0 0',
+            paddingTop: 'clamp(20px,2.6vw,26px)',
+            borderTop: `1px solid ${C.rule}`,
+          }}
+        >
+          {[
+            ['Available', 'Taking work now'],
+            ['Quotes', 'Fixed price, in writing'],
+            ['Handover', 'Everything in your name'],
+          ].map(([k, v]) => (
+            <div key={k}>
+              <dt style={{ font: `600 11px/1 ${BODY}`, letterSpacing: '.18em', textTransform: 'uppercase', color: C.aqua, marginBottom: 7 }}>
+                {k}
+              </dt>
+              <dd style={{ font: `400 14.5px/1.4 ${BODY}`, color: C.muted, margin: 0 }}>{v}</dd>
+            </div>
+          ))}
+        </dl>
+      </Reveal>
     </Shell>
-  )
-}
-
-function TiltCard({ children, style }) {
-  const ref = useRef(null)
-
-  const onMove = (e) => {
-    const el = ref.current
-    if (!el) return
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
-    const r = el.getBoundingClientRect()
-    const px = (e.clientX - r.left) / r.width
-    const py = (e.clientY - r.top) / r.height
-    el.style.transform = `perspective(1000px) rotateY(${(px - 0.5) * 8}deg) rotateX(${
-      (0.5 - py) * 8
-    }deg) translateY(-5px)`
-    el.style.setProperty('--sx', `${px * 100}%`)
-    el.style.setProperty('--sy', `${py * 100}%`)
-  }
-
-  const onLeave = () => {
-    if (ref.current) ref.current.style.transform = ''
-  }
-
-  return (
-    <article ref={ref} className="svc" onMouseMove={onMove} onMouseLeave={onLeave} style={style}>
-      <span className="sheen" aria-hidden="true" />
-      {children}
-    </article>
   )
 }
 
@@ -766,7 +722,7 @@ function Services() {
         style={{
           display: 'grid',
           gridTemplateColumns: 'repeat(2,minmax(0,1fr))',
-          gap: 'clamp(16px,2vw,24px)',
+          gap: 'clamp(16px,2vw,22px)',
           marginTop: 'clamp(36px,4.6vw,56px)',
         }}
       >
@@ -774,7 +730,7 @@ function Services() {
           <Reveal key={s.n} delay={i * 0.06}>
             <TiltCard
               style={{
-                ...cardBase,
+                ...glass,
                 padding: 'clamp(24px,3vw,34px)',
                 height: '100%',
                 display: 'flex',
@@ -782,44 +738,29 @@ function Services() {
                 transition: 'transform .5s cubic-bezier(.2,.7,.3,1), box-shadow .35s, border-color .35s',
               }}
             >
+              <div style={{ font: `600 11px/1 ${BODY}`, letterSpacing: '.2em', color: C.aqua, marginBottom: 16 }}>{s.n}</div>
               <h3
                 style={{
-                  font: `500 clamp(21px,2.2vw,26px)/1.2 ${DISPLAY}`,
+                  font: `500 clamp(21px,2.2vw,27px)/1.2 ${DISPLAY}`,
                   fontVariationSettings: "'SOFT' 40, 'WONK' 1",
-                  color: C.ink,
+                  color: C.text,
                   margin: 0,
                   letterSpacing: '-.015em',
                 }}
               >
                 {s.name}
               </h3>
-              <p
-                style={{
-                  font: `500 clamp(15px,1.5vw,17px)/1.45 ${BODY}`,
-                  color: C.stamp,
-                  margin: '10px 0 14px',
-                }}
-              >
-                {s.line}
-              </p>
-              <p style={{ font: `400 15px/1.65 ${BODY}`, color: C.muted, margin: 0, flex: 1 }}>{s.body}</p>
-              <ul
-                style={{
-                  listStyle: 'none',
-                  padding: 0,
-                  margin: '22px 0 0',
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  gap: 8,
-                }}
-              >
+              <p style={{ font: `500 clamp(15px,1.5vw,17px)/1.45 ${BODY}`, color: C.ice, margin: '10px 0 14px' }}>{s.line}</p>
+              <p style={{ font: `400 15px/1.68 ${BODY}`, color: C.muted, margin: 0, flex: 1 }}>{s.body}</p>
+              <ul style={{ listStyle: 'none', padding: 0, margin: '22px 0 0', display: 'flex', flexWrap: 'wrap', gap: 8 }}>
                 {s.tags.map((t) => (
                   <li
                     key={t}
+                    className="tag"
                     style={{
                       font: `500 12.5px/1 ${BODY}`,
                       color: C.muted,
-                      background: C.paper,
+                      background: 'rgba(255,255,255,.04)',
                       border: `1px solid ${C.rule}`,
                       borderRadius: 999,
                       padding: '7px 12px',
@@ -849,18 +790,12 @@ function Process() {
         </Lede>
       </Reveal>
 
-      <ol
-        style={{
-          listStyle: 'none',
-          padding: 0,
-          margin: 'clamp(36px,4.6vw,56px) 0 0',
-          display: 'grid',
-          gap: 0,
-        }}
-      >
-        {PROCESS.map((p, i) => (
-          <Reveal key={p.n} delay={i * 0.05}>
+      <Reveal delay={0.08}>
+        <ol style={{ listStyle: 'none', padding: 'clamp(8px,1.4vw,18px) clamp(20px,3vw,38px)', margin: 'clamp(36px,4.6vw,56px) 0 0', ...glass }}>
+          {PROCESS.map((p, i) => (
             <li
+              key={p.n}
+              className="step"
               style={{
                 display: 'grid',
                 gridTemplateColumns: 'auto minmax(0,1fr)',
@@ -868,14 +803,13 @@ function Process() {
                 padding: 'clamp(22px,2.8vw,30px) 0',
                 borderTop: i === 0 ? 'none' : `1px solid ${C.rule}`,
               }}
-              className="step"
             >
               <div
                 style={{
                   font: `500 clamp(30px,4vw,46px)/1 ${DISPLAY}`,
                   fontVariationSettings: "'SOFT' 60, 'WONK' 1, 'opsz' 120",
-                  color: C.stamp,
-                  opacity: 0.42,
+                  color: C.aqua,
+                  opacity: 0.5,
                   fontStyle: 'italic',
                   minWidth: '1.6em',
                 }}
@@ -888,28 +822,21 @@ function Process() {
                   style={{
                     font: `500 clamp(20px,2.2vw,27px)/1.2 ${DISPLAY}`,
                     fontVariationSettings: "'SOFT' 40, 'WONK' 1",
-                    color: C.ink,
+                    color: C.text,
                     margin: 0,
                     letterSpacing: '-.015em',
                   }}
                 >
                   {p.t}
                 </h3>
-                <p
-                  style={{
-                    font: `400 clamp(15px,1.5vw,16.5px)/1.65 ${BODY}`,
-                    color: C.muted,
-                    margin: '9px 0 0',
-                    maxWidth: 660,
-                  }}
-                >
+                <p style={{ font: `400 clamp(15px,1.5vw,16.5px)/1.68 ${BODY}`, color: C.muted, margin: '9px 0 0', maxWidth: 660 }}>
                   {p.b}
                 </p>
               </div>
             </li>
-          </Reveal>
-        ))}
-      </ol>
+          ))}
+        </ol>
+      </Reveal>
     </Shell>
   )
 }
@@ -919,15 +846,15 @@ function Contact() {
     <Shell id="contact" style={{ paddingBottom: 'clamp(80px,9vw,120px)' }}>
       <Reveal>
         <div
+          className="contactcard"
           style={{
-            ...cardBase,
+            ...glass,
             padding: 'clamp(32px,5vw,64px)',
             display: 'grid',
             gridTemplateColumns: 'minmax(0,1.25fr) minmax(0,.85fr)',
             gap: 'clamp(28px,4vw,56px)',
             alignItems: 'center',
           }}
-          className="contactcard"
         >
           <div>
             <Eyebrow>Start here</Eyebrow>
@@ -936,7 +863,7 @@ function Contact() {
                 font: `500 clamp(28px,4.2vw,48px)/1.08 ${DISPLAY}`,
                 fontVariationSettings: "'SOFT' 50, 'WONK' 1, 'opsz' 110",
                 letterSpacing: '-.02em',
-                color: C.ink,
+                color: C.text,
                 margin: 0,
               }}
             >
@@ -951,40 +878,23 @@ function Contact() {
             </div>
           </div>
 
-          <div
-            style={{
-              background: C.paper,
-              border: `1px solid ${C.rule}`,
-              borderRadius: 14,
-              padding: 'clamp(22px,2.6vw,28px)',
-            }}
-          >
-            <p
-              style={{
-                font: `500 15px/1.55 ${BODY}`,
-                color: C.ink,
-                margin: '0 0 18px',
-              }}
-            >
+          <div style={{ background: 'rgba(255,255,255,.04)', border: `1px solid ${C.rule}`, borderRadius: 12, padding: 'clamp(22px,2.6vw,28px)' }}>
+            <p style={{ font: `500 15px/1.6 ${BODY}`, color: C.text, margin: '0 0 18px' }}>
               No pricing page on purpose — every project is different. Tell me what you need and I'll
               quote you honestly.
             </p>
             <div style={{ height: 1, background: C.rule, margin: '0 0 18px' }} />
             <dl style={{ margin: 0, display: 'grid', gap: 14 }}>
               <div>
-                <dt style={{ font: `600 11px/1 ${BODY}`, letterSpacing: '.16em', textTransform: 'uppercase', color: C.stamp, marginBottom: 6 }}>
-                  Email
-                </dt>
+                <dt style={{ font: `600 11px/1 ${BODY}`, letterSpacing: '.18em', textTransform: 'uppercase', color: C.aqua, marginBottom: 6 }}>Email</dt>
                 <dd style={{ margin: 0 }}>
-                  <a className="link" href={`mailto:${EMAIL}`} style={{ font: `400 15px/1.4 ${BODY}`, color: C.ink }}>
+                  <a className="link" href={`mailto:${EMAIL}`} style={{ font: `400 15px/1.4 ${BODY}`, color: C.text }}>
                     {EMAIL}
                   </a>
                 </dd>
               </div>
               <div>
-                <dt style={{ font: `600 11px/1 ${BODY}`, letterSpacing: '.16em', textTransform: 'uppercase', color: C.stamp, marginBottom: 6 }}>
-                  Based in
-                </dt>
+                <dt style={{ font: `600 11px/1 ${BODY}`, letterSpacing: '.18em', textTransform: 'uppercase', color: C.aqua, marginBottom: 6 }}>Based in</dt>
                 <dd style={{ margin: 0, font: `400 15px/1.4 ${BODY}`, color: C.muted }}>
                   Cape Town — remote work welcome, anywhere in SA
                 </dd>
@@ -1018,62 +928,37 @@ function Contact() {
 
 export default function App() {
   return (
-    <div style={{ background: C.paper, color: C.ink, minHeight: '100vh', overflowX: 'hidden' }}>
+    <div style={{ background: C.abyss, color: C.text, minHeight: '100vh', overflowX: 'hidden' }}>
       <style>{`
         @import url('https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght,SOFT,WONK@0,9..144,300..900,0..100,0..1;1,9..144,300..900,0..100,0..1&family=Karla:wght@300..800&display=swap');
 
         * { box-sizing: border-box; }
         html { scroll-behavior: smooth; }
-        body { margin: 0; -webkit-font-smoothing: antialiased; background: ${C.paper}; }
+        body { margin: 0; -webkit-font-smoothing: antialiased; background: ${C.abyss}; }
+        ::selection { background: ${C.aqua}; color: ${C.abyss}; }
 
-        /* A faint paper tooth over the ground — depth without an image. */
-        body::before {
-          content: '';
-          position: fixed;
-          inset: 0;
-          pointer-events: none;
-          z-index: 0;
-          opacity: .5;
-          background-image:
-            radial-gradient(circle at 18% 12%, rgba(255,255,255,.55), transparent 46%),
-            radial-gradient(circle at 84% 78%, rgba(39,53,126,.05), transparent 52%);
-        }
-        #root { position: relative; z-index: 1; }
-
-        a.navlink:hover, a.link:hover { color: ${C.stamp}; }
+        a.navlink:hover, a.link:hover { color: ${C.aqua}; }
         a.link { text-decoration-color: ${C.rule}; text-underline-offset: 3px; }
-
-        a.wa:hover { filter: brightness(1.08); }
-        a.ghost:hover { background: ${C.paperDeep}; border-color: ${C.ink}; }
+        a.wa:hover { filter: brightness(1.1); }
+        a.ghost:hover { background: rgba(255,255,255,.06); border-color: ${C.aqua}; }
+        .tag { transition: border-color .3s, color .3s; }
+        .svc:hover .tag { border-color: rgba(95,232,208,.3); }
 
         .svc { position: relative; will-change: transform; }
         .svc > *:not(.sheen) { position: relative; z-index: 1; }
         .sheen {
-          position: absolute;
-          inset: 0;
-          border-radius: 18px;
-          pointer-events: none;
-          z-index: 0;
-          opacity: 0;
+          position: absolute; inset: 0; border-radius: 16px;
+          pointer-events: none; z-index: 0; opacity: 0;
           transition: opacity .4s ease;
-          background: radial-gradient(340px circle at var(--sx,50%) var(--sy,0%), rgba(255,255,255,.9), rgba(255,255,255,0) 62%);
+          background: radial-gradient(340px circle at var(--sx,50%) var(--sy,0%), rgba(95,232,208,.16), rgba(95,232,208,0) 62%);
         }
-        .svc:hover .sheen { opacity: .6; }
-        .svc:hover {
-          border-color: ${C.stamp};
-          box-shadow: 0 1px 0 rgba(36,27,18,.04), 0 34px 60px -26px rgba(36,27,18,.55);
-        }
-        .herocard:hover { transform: rotate(0deg); }
+        .svc:hover .sheen { opacity: 1; }
+        .svc:hover { border-color: ${C.ruleHi}; }
 
-        :focus-visible {
-          outline: 2px solid ${C.stamp};
-          outline-offset: 3px;
-          border-radius: 4px;
-        }
+        :focus-visible { outline: 2px solid ${C.aqua}; outline-offset: 3px; border-radius: 4px; }
 
         @media (max-width: 860px) {
-          .herogrid, .contactcard { grid-template-columns: minmax(0,1fr) !important; }
-          .herocard { transform: rotate(-1deg) !important; }
+          .contactcard { grid-template-columns: minmax(0,1fr) !important; }
         }
         @media (max-width: 760px) {
           .cardgrid { grid-template-columns: minmax(0,1fr) !important; }
@@ -1085,18 +970,34 @@ export default function App() {
         @media (prefers-reduced-motion: reduce) {
           html { scroll-behavior: auto; }
           .reveal { opacity: 1 !important; transform: none !important; transition: none !important; }
-          .svc, .herocard { transition: none !important; transform: none !important; }
-          .svc:hover { transform: none; }
+          .svc { transition: none !important; transform: none !important; }
         }
       `}</style>
 
-      <Nav />
-      <main>
-        <Hero />
-        <Services />
-        <Process />
-        <Contact />
-      </main>
+      <WaterBackground />
+
+      {/* Scrim: keeps type legible over moving water. */}
+      <div
+        aria-hidden="true"
+        style={{
+          position: 'fixed',
+          inset: 0,
+          zIndex: 1,
+          pointerEvents: 'none',
+          background:
+            'linear-gradient(180deg, rgba(3,8,13,.55) 0%, rgba(3,8,13,.38) 40%, rgba(3,8,13,.60) 100%)',
+        }}
+      />
+
+      <div style={{ position: 'relative', zIndex: 2 }}>
+        <Nav />
+        <main>
+          <Hero />
+          <Services />
+          <Process />
+          <Contact />
+        </main>
+      </div>
     </div>
   )
 }
